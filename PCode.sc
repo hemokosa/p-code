@@ -1,101 +1,256 @@
+// P-Code Continuo
+//
+// Named for the basso continuo: the part that plays from the first bar to
+// the last without stopping. The class name stays PCode - this is P-Code
+// grown up, not a different language.
+
 PCode {
+    classvar <version;
     classvar <current;
+    classvar <population;
+    classvar <>maxVoices;
+    classvar <>maxSpawnPerGen;
+    classvar <>turnover;
     classvar <>stepDur;
     classvar <>defaultAmp;
+    classvar <>articulation;
     classvar maxExpansion;
     classvar dotChars;
+    classvar selfOps, mutClasses, maxMutations, maxGenome;
+    classvar <>minFreq, <>maxFreq, <>defaultFreq;
+    classvar glyphMap, waveChars;
 
     var <code, <expanded, <events;
     var routine, <isPlaying, <isLooping;
     var <hasRegex;
+    var <source, <generation, <isSelfMod, <>verbose;
+    var heldSynth, heldType, heldFreq, heldAmp;
 
     *initClass {
+        version = "Continuo";
+        population = List.new;
+        maxVoices = 8;
+        maxSpawnPerGen = 4;
+        turnover = false;
         stepDur = 1/30;
         defaultAmp = 0.3;
+        // \pluck: every step gets its own envelope (the original character)
+        // \tie:   an unchanged note holds, across loop boundaries too
+        // \glide: the oscillator also survives frequency changes
+        articulation = \tie;
         maxExpansion = 131072;
         dotChars = "~^N[=#";
+        selfOps = "&!$%:";
+        // Point mutation stays inside a symbol's own class, so rhythm
+        // survives while pitch and timbre drift. Anything unclassified
+        // (letters, punctuation) drifts toward the waveform class.
+        mutClasses = ["~^N[=", "0123456789", "+-*/", "<>"];
+        maxMutations = 64;
+        maxGenome = 4096;
+
+        // Narrower than the textbook 20-20000: the extremes are the first
+        // thing to go with age, and small speakers do not reproduce them at
+        // all. Folding into a band everyone can actually hear keeps a typo
+        // audible rather than merely legal.
+        minFreq = 50;
+        maxFreq = 10000;
+        defaultFreq = 441;
+        waveChars = "~^N[";
+
+        // The reserved symbols are pictures of their waveforms, so an
+        // unrecognised character can be read as the waveform it most
+        // resembles rather than flattened into noise. Round glyphs sound
+        // round; pointed glyphs sound pointed; thin marks are pauses, the
+        // way punctuation is a pause when reading aloud. Anything that
+        // resembles nothing still falls through to noise.
+        glyphMap = IdentityDictionary.new;
+        "sSoOcCeuU".do    { |c| glyphMap.put(c, $~) };
+        "vVwWAxXyY".do    { |c| glyphMap.put(c, $^) };
+        "nMmZzKkRr".do    { |c| glyphMap.put(c, $N) };
+        "]})IilLTtHhFE".do { |c| glyphMap.put(c, $[) };
+        ".,'\"`".do       { |c| glyphMap.put(c, $=) };
     }
 
     *setup {
         var fadeTime = 0.002;
+        var waves = (
+            sine:  { |freq| SinOsc.ar(freq) },
+            tri:   { |freq| LFTri.ar(freq) },
+            saw:   { |freq| LFSaw.ar(freq) },
+            pulse: { |freq| (LFPulse.ar(freq, 0, 0.5) * 2) - 1 },
+            noise: { |freq| WhiteNoise.ar }
+        );
 
-        SynthDef(\pcode_sine, { |out=0, freq=440, dur=0.0333, amp=0.3|
-            var sig = SinOsc.ar(freq);
-            var env = EnvGen.kr(
-                Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
-                doneAction: 2
-            );
-            Out.ar(out, (sig * env * amp).dup);
-        }).add;
+        waves.keysValuesDo { |name, ugen|
+            // Plucked: the step carries its own envelope and frees itself.
+            SynthDef(("pcode_" ++ name).asSymbol, { |out=0, freq=440, dur=0.0333, amp=0.3|
+                var env = EnvGen.kr(
+                    Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
+                    doneAction: 2
+                );
+                Out.ar(out, (ugen.value(freq) * env * amp).dup);
+            }).add;
 
-        SynthDef(\pcode_tri, { |out=0, freq=440, dur=0.0333, amp=0.3|
-            var sig = LFTri.ar(freq);
-            var env = EnvGen.kr(
-                Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
-                doneAction: 2
-            );
-            Out.ar(out, (sig * env * amp).dup);
-        }).add;
+            // Held: one oscillator keeps running across steps and only
+            // stops when the gate closes, so a repeated note is a single
+            // unbroken tone instead of one attack every step.
+            SynthDef(("pcode_" ++ name ++ "_held").asSymbol, { |out=0, freq=440, amp=0.3, gate=1|
+                var env = EnvGen.kr(
+                    Env.asr(fadeTime, 1, fadeTime, \lin), gate, doneAction: 2
+                );
+                Out.ar(out, (ugen.value(freq) * env * Lag.kr(amp, fadeTime)).dup);
+            }).add;
+        };
 
-        SynthDef(\pcode_saw, { |out=0, freq=440, dur=0.0333, amp=0.3|
-            var sig = LFSaw.ar(freq);
-            var env = EnvGen.kr(
-                Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
-                doneAction: 2
-            );
-            Out.ar(out, (sig * env * amp).dup);
-        }).add;
-
-        SynthDef(\pcode_pulse, { |out=0, freq=440, dur=0.0333, amp=0.3|
-            var sig = LFPulse.ar(freq, 0, 0.5) * 2 - 1;
-            var env = EnvGen.kr(
-                Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
-                doneAction: 2
-            );
-            Out.ar(out, (sig * env * amp).dup);
-        }).add;
-
-        SynthDef(\pcode_noise, { |out=0, dur=0.0333, amp=0.3|
-            var sig = WhiteNoise.ar;
-            var env = EnvGen.kr(
-                Env.linen(fadeTime, (dur - (fadeTime * 2)).max(0), fadeTime),
-                doneAction: 2
-            );
-            Out.ar(out, (sig * env * amp).dup);
-        }).add;
-
-        "PCode ready.".postln;
+        "P-Code % ready.".format(version).postln;
     }
 
     *new { |codeString|
         ^super.new.init(codeString)
     }
 
+    // Replaces the whole population with a single new voice.
     *go { |codeString|
-        current !? { current.stop };
-        current = this.new(codeString).loop;
-        ^current
+        this.hush;
+        ^this.new(codeString).loop;
+    }
+
+    // Adds a voice alongside the ones already playing.
+    *add { |codeString|
+        ^this.new(codeString).loop;
     }
 
     *hush {
-        current !? { current.stop };
+        population.copy.do { |voice| voice.stop };
+        population = List.new;
         current = nil;
+    }
+
+    *status {
+        if (population.size == 0) { ^"PCode: silent".postln };
+        "PCode: % voice(s), max %".format(population.size, maxVoices).postln;
+        population.do { |v, i|
+            "  [%] gen % | %".format(
+                i.asString.padLeft(2), v.generation.asString.padLeft(4), v.source
+            ).postln;
+        };
+    }
+
+    // population is FIFO, so index 0 is the oldest living voice.
+    *prRegister { |voice|
+        if (population.includes(voice).not) { population.add(voice) };
+        current = voice;
+    }
+
+    *prUnregister { |voice|
+        population.remove(voice);
+        if (current === voice) { current = population.last };
+    }
+
+    // Never retires `except`: a voice that stopped itself mid-generation
+    // would abandon the spawn it was in the middle of.
+    *prRetireOldest { |except|
+        var victim = population.detect { |v| v !== except };
+        victim !? { |v| v.stop };
+        ^victim
     }
 
     init { |codeString|
         code = codeString ? "";
+        source = code;
+        generation = 0;
         isPlaying = false;
         isLooping = false;
         hasRegex = code.find("(").notNil;
+        isSelfMod = this.prHasSelfOps(code);
+        verbose = isSelfMod;
         expanded = this.prExpandAll(code);
         events = this.prMergeEvents(this.prTokenize(expanded));
+    }
+
+    prHasSelfOps { |str|
+        ^selfOps.any { |c| str.find(c.asString).notNil }
     }
 
     // ========== Expansion Pipeline ==========
 
     prExpandAll { |str|
+        str = this.prExpandSelf(str);
         str = this.prExpandRegex(str);
+        str = this.prBalanceBrackets(str);
         ^this.prExpandBrackets(str);
+    }
+
+    // ========== Self-Reference (quine) ==========
+
+    // '&' expands to the current genome, with its own '&' stripped so
+    // the recursion bottoms out at one level.
+    prExpandSelf { |str|
+        var result, quoted;
+        if (str.find("&").isNil) { ^str };
+        quoted = "";
+        source.do { |c| if (c != $&) { quoted = quoted ++ c.asString } };
+        result = "";
+        str.do { |char|
+            if (char == $&) {
+                if ((result.size + quoted.size) <= maxExpansion) {
+                    result = result ++ quoted;
+                };
+            } {
+                result = result ++ char.asString;
+            };
+        };
+        ^result;
+    }
+
+    // ========== Mutation ==========
+
+    // Mutation ops are counted in the *expanded* string (phenotype) but
+    // applied to the genome (source), so bracket nesting sets the rate.
+    prMutate { |genome, phenotype|
+        var nPoint = 0, nDup = 0, nDel = 0, s = genome;
+        phenotype.do { |c|
+            case
+            { c == $! } { nPoint = nPoint + 1 }
+            { c == $$ } { nDup = nDup + 1 }
+            { c == $% } { nDel = nDel + 1 };
+        };
+        nPoint.min(maxMutations).do { s = this.prPointMutate(s) };
+        nDup.min(maxMutations).do { s = this.prDuplicate(s) };
+        nDel.min(maxMutations).do { s = this.prDelete(s) };
+        ^s;
+    }
+
+    prPointMutate { |s|
+        var out, i, ch, cls;
+        if (s.size == 0) { ^s };
+        i = s.size.rand;
+        ch = s[i];
+        // The mutation machinery is inherited, never spontaneously written:
+        // without this, a stray '%' appears and deletes the whole genome.
+        if (selfOps.find(ch.asString).notNil) { ^s };
+        cls = mutClasses.detect { |k| k.find(ch.asString).notNil } ? mutClasses[0];
+        out = s.copy;
+        out.put(i, cls[cls.size.rand]);
+        ^out;
+    }
+
+    prDuplicate { |s|
+        var start, len, seg;
+        if ((s.size == 0) or: { s.size >= maxGenome }) { ^s };
+        len = rrand(1, 4).min(s.size);
+        start = (s.size - len + 1).rand;
+        seg = s.copyRange(start, start + len - 1);
+        ^(s.keep(start + len) ++ seg ++ s.drop(start + len));
+    }
+
+    // Deletes a single symbol: duplication grows faster than deletion
+    // shrinks, so lineages tend to elaborate rather than collapse.
+    prDelete { |s|
+        var i;
+        if (s.size <= 1) { ^s };
+        i = s.size.rand;
+        ^(s.keep(i) ++ s.drop(i + 1));
     }
 
     // ========== Regex Expansion ==========
@@ -382,33 +537,100 @@ PCode {
 
     // ========== Merge Consecutive Events ==========
 
+    // Raw events are [type, freq, stepDur, amp]; runs that agree on all four
+    // collapse into one [type, freq, totalDur, amp] so a held note is a single
+    // synth instead of a string of separately-enveloped clicks.
     prMergeEvents { |rawEvents|
-        var result, prev;
+        var result, type, freq, step, amp, artic, total;
         if (rawEvents.size == 0) { ^rawEvents };
         result = List.new;
-        prev = [rawEvents[0][0], rawEvents[0][1], 1];
-        rawEvents.do { |event, i|
+        type  = rawEvents[0][0];
+        freq  = rawEvents[0][1];
+        step  = rawEvents[0][2];
+        amp   = rawEvents[0][3];
+        artic = rawEvents[0][4];
+        total = step;
+        rawEvents.do { |e, i|
             if (i > 0) {
-                if ((event[0] == prev[0]) and: { event[1] == prev[1] }) {
-                    prev[2] = prev[2] + 1;
+                if ((e[0] == type) and: { e[1] == freq }
+                    and: { e[2] == step } and: { e[3] == amp }
+                    and: { e[4] == artic })
+                {
+                    total = total + e[2];
                 } {
-                    result.add(prev.copy);
-                    prev = [event[0], event[1], 1];
+                    result.add([type, freq, total, amp, artic]);
+                    type = e[0]; freq = e[1]; step = e[2];
+                    amp = e[3]; artic = e[4];
+                    total = step;
                 };
             };
         };
-        result.add(prev);
+        result.add([type, freq, total, amp, artic]);
         ^result.asArray;
+    }
+
+    // ========== Recovery ==========
+
+    // Folds a frequency into the audible band by octaves instead of clipping
+    // it. A digit typed twice moves the note an octave, not out of hearing,
+    // and the pitch class survives. Returns nil when there is no pitch to
+    // recover at all, so the caller can fall back to the last one heard.
+    prFold { |f|
+        var n = 0;
+        if (f.isNil) { ^nil };
+        if (f != f) { ^nil };            // NaN
+        f = f.abs;
+        if (f <= 0) { ^nil };
+        while { (f < minFreq) and: { n < 64 } } { f = f * 2; n = n + 1 };
+        while { (f > maxFreq) and: { n < 64 } } { f = f * 0.5; n = n + 1 };
+        if ((f < minFreq) or: { f > maxFreq }) { ^nil };
+        ^f
+    }
+
+    prApplyOp { |oper, freq, num|
+        case
+        { oper == $+ } { ^freq + num }
+        { oper == $- } { ^freq - num }
+        { oper == $* } { ^freq * num }
+        { oper == $/ } { if (num != 0) { ^freq / num } { ^freq } };
+        ^freq
+    }
+
+    // An unopened '>' gets its '<' at the head of the code, mirroring the
+    // way an unclosed '<' already gets its '>' at the end. Brackets are
+    // balanced from whichever side is missing.
+    prBalanceBrackets { |str|
+        var depth = 0, deficit = 0;
+        str.do { |c|
+            case
+            { c == $< } { depth = depth + 1 }
+            { c == $> } { if (depth > 0) { depth = depth - 1 } { deficit = deficit + 1 } };
+        };
+        if (deficit == 0) { ^str };
+        ^(String.fill(deficit, { $< }) ++ str);
     }
 
     // ========== Tokenizer ==========
 
     prTokenize { |str|
         var result, i, freq, op, char, numStr, num, hasDot;
+        var dur, amp, rebind, sym;
+        var lastNum, lastFreq, heard, artic;
         result = List.new;
         i = 0;
         freq = 0;
         op = nil;
+        lastNum = 0;
+        // The pitch last actually heard. Code that asks for a waveform
+        // without a usable frequency gets this instead of silence.
+        lastFreq = defaultFreq;
+        // Interpreter state. Rebuilt from the class defaults at the start of
+        // every generation, then rewritten by the code as it runs, so the
+        // sound of a genome depends on nothing but the genome.
+        dur = stepDur;
+        amp = defaultAmp;
+        artic = articulation;
+        rebind = IdentityDictionary.new;
 
         while { i < str.size } {
             char = str[i];
@@ -424,31 +646,67 @@ PCode {
                     i = i + 1;
                 };
                 num = numStr.asFloat;
+                lastNum = num;
 
                 if (op.notNil) {
-                    case
-                    { op == $+ } { freq = freq + num }
-                    { op == $- } { freq = freq - num }
-                    { op == $* } { freq = freq * num }
-                    { op == $/ } { if (num != 0) { freq = freq / num } };
+                    freq = this.prApplyOp(op, freq, num);
                     op = nil;
                 } {
                     freq = num;
                 };
             } {
                 case
-                { char == $~ } { result.add([\sine, freq]) }
-                { char == $^ } { result.add([\tri, freq]) }
-                { char == $N } { result.add([\saw, freq]) }
-                { char == $[ } { result.add([\pulse, freq]) }
-                { char == $= } { result.add([\rest, 0]) }
-                { char == $+ } { op = $+ }
-                { char == $- } { op = $- }
-                { char == $* } { op = $* }
-                { char == $/ } { op = $/ }
-                { char.isSpace } { /* skip whitespace */ }
-                { true } { result.add([\noise, 0]) };
-                i = i + 1;
+                { char == $? } {
+                    // ?XY rebinds symbol X to behave as Y for the rest of
+                    // this generation. Consumes its two operands.
+                    if ((i + 2) < str.size) { rebind.put(str[i+1], str[i+2]) };
+                    i = i + 3;
+                }
+                { char == $| } {
+                    // |p |t |g pick how notes join, overriding the class
+                    // setting for the rest of this generation.
+                    if ((i + 1) < str.size) {
+                        case
+                        { str[i+1] == $p } { artic = \pluck }
+                        { str[i+1] == $t } { artic = \tie }
+                        { str[i+1] == $g } { artic = \glide };
+                    };
+                    i = i + 2;
+                }
+                { true } {
+                    // Explicit rebinding first, then glyph reading, so a
+                    // rebinding target is understood the same way as any
+                    // other character: '?~s' means sine, not noise.
+                    sym = rebind[char] ? char;
+                    sym = glyphMap[sym] ? sym;
+
+                    if (waveChars.find(sym.asString).notNil) {
+                        // An operator that never got its operand reuses the
+                        // most recent number, rather than dropping the intent.
+                        if (op.notNil) {
+                            freq = this.prApplyOp(op, freq, lastNum);
+                            op = nil;
+                        };
+                        heard = this.prFold(freq);
+                        if (heard.isNil) { heard = lastFreq } { lastFreq = heard };
+                    };
+
+                    case
+                    { sym == $~ } { result.add([\sine, heard, dur, amp, artic]) }
+                    { sym == $^ } { result.add([\tri, heard, dur, amp, artic]) }
+                    { sym == $N } { result.add([\saw, heard, dur, amp, artic]) }
+                    { sym == $[ } { result.add([\pulse, heard, dur, amp, artic]) }
+                    { sym == $= } { result.add([\rest, 0, dur, amp, artic]) }
+                    { sym == $_ } { dur = 1 / freq.clip(0.5, 500) }
+                    { sym == $; } { amp = freq.clip(0, 1) }
+                    { sym == $+ } { op = $+ }
+                    { sym == $- } { op = $- }
+                    { sym == $* } { op = $* }
+                    { sym == $/ } { op = $/ }
+                    { sym.isSpace } { /* skip whitespace */ }
+                    { true } { result.add([\noise, 0, dur, amp, artic]) };
+                    i = i + 1;
+                };
             };
         };
 
@@ -461,8 +719,10 @@ PCode {
         this.stop;
         isPlaying = true;
         isLooping = false;
+        PCode.prRegister(this);
         routine = Routine({
-            this.prPlayEvents;
+            this.prPlayGeneration;
+            this.stop;
         }).play;
         ^this
     }
@@ -471,71 +731,156 @@ PCode {
         this.stop;
         isPlaying = true;
         isLooping = true;
+        PCode.prRegister(this);
         routine = Routine({
             while { this.isLooping } {
-                this.prPlayEvents;
+                this.prPlayGeneration;
             };
         }).play;
         ^this
     }
 
-    prPlayEvents {
-        var currentEvents;
-        if (hasRegex) {
-            currentEvents = this.prMergeEvents(
-                this.prTokenize(this.prExpandAll(code))
-            );
+    prPlayGeneration {
+        var phenotype;
+        if (hasRegex or: { isSelfMod }) {
+            phenotype = this.prExpandAll(source);
+            expanded = phenotype;
+            events = this.prMergeEvents(this.prTokenize(phenotype));
         } {
-            currentEvents = events;
+            phenotype = expanded;
         };
+
+        this.prPlayEvents(events);
+
+        if (isSelfMod) {
+            var nSpawn = 0, before = source;
+            phenotype.do { |c| if (c == $:) { nSpawn = nSpawn + 1 } };
+
+            source = this.prMutate(source, phenotype);
+            generation = generation + 1;
+            // A mutation can destroy the mutator itself: the lineage ends.
+            isSelfMod = this.prHasSelfOps(source);
+            hasRegex = source.find("(").notNil;
+            // Only drift is worth reporting; a stable genome would otherwise
+            // print an identical line 30 times a second.
+            if (verbose and: { source != before }) {
+                "gen % | %".format(generation, source).postln;
+                if (isSelfMod.not) { "  (mutator lost - genome is now fixed)".postln };
+            };
+
+            nSpawn.min(maxSpawnPerGen).do { this.prSpawn };
+        };
+    }
+
+    // Replication is imperfect: the child carries one copying error, so a
+    // genome needs nothing but ':' to found a diverging population.
+    prSpawn {
+        var child;
+        if (PCode.population.size >= PCode.maxVoices) {
+            // At carrying capacity. By default the birth simply fails, so the
+            // population settles and stays listenable; with turnover on, the
+            // oldest voice makes room and lineages churn indefinitely.
+            if (PCode.turnover.not) { ^nil };
+            if (PCode.prRetireOldest(this).isNil) { ^nil };
+        };
+        child = PCode(this.prPointMutate(source));
+        child.verbose = false;   // a population would flood the post window
+        ^child.loop;
+    }
+
+    prPlayEvents { |currentEvents|
         if (currentEvents.size > 0) {
             currentEvents.do { |event|
-                var type, freq, count, dur;
-                type = event[0];
-                freq = event[1];
-                count = event[2] ? 1;
-                dur = stepDur * count;
-
-                case
-                { type == \rest } { /* silence */ }
-                { type == \noise } {
-                    Synth(\pcode_noise, [\dur, dur, \amp, defaultAmp]);
-                }
-                { true } {
-                    Synth(("pcode_" ++ type).asSymbol, [
-                        \freq, freq.abs.max(0.01),
-                        \dur, dur,
-                        \amp, defaultAmp
-                    ]);
-                };
-
-                dur.wait;
+                this.prSound(event[0], event[1], event[2], event[3], event[4]);
+                event[2].wait;
             };
         } {
             stepDur.wait;
         };
     }
 
+    // Frequencies arrive already folded into the audible band by the tokenizer.
+    prSound { |type, freq, dur, amp, artic|
+        var unchanged;
+
+        if (type == \rest) { ^this.prRelease };
+
+        if (artic == \pluck) {
+            this.prRelease;
+            ^Synth(("pcode_" ++ type).asSymbol,
+                [\freq, freq, \dur, dur, \amp, amp]);
+        };
+
+        // Nothing about the note changed, so let the oscillator keep running.
+        // This is what carries a tone across the end of a generation.
+        unchanged = heldSynth.notNil and: { heldType == type } and: {
+            (artic == \glide) or: { heldFreq == freq }
+        };
+
+        if (unchanged) {
+            if (freq != heldFreq) { heldSynth.set(\freq, freq); heldFreq = freq };
+            if (amp != heldAmp) { heldSynth.set(\amp, amp); heldAmp = amp };
+            ^this
+        };
+
+        this.prRelease;
+        heldSynth = Synth(("pcode_" ++ type ++ "_held").asSymbol,
+            [\freq, freq, \amp, amp]);
+        heldType = type;
+        heldFreq = freq;
+        heldAmp = amp;
+        ^this
+    }
+
+    prRelease {
+        heldSynth !? { |syn| syn.set(\gate, 0) };
+        heldSynth = nil;
+        heldType = nil;
+        ^this
+    }
+
     stop {
+        var r = routine;
         isLooping = false;
         isPlaying = false;
-        routine !? { routine.stop };
         routine = nil;
+        this.prRelease;
+        PCode.prUnregister(this);
+        // Stopping the running routine from inside itself never returns,
+        // so every bit of bookkeeping has to happen before this line.
+        r !? { r.stop };
+        ^this
+    }
+
+    // Rewind the lineage back to the original code.
+    reset {
+        source = code;
+        generation = 0;
+        hasRegex = code.find("(").notNil;
+        isSelfMod = this.prHasSelfOps(code);
+        expanded = this.prExpandAll(code);
+        events = this.prMergeEvents(this.prTokenize(expanded));
         ^this
     }
 
     // ========== Debug ==========
 
     dump {
-        var maxShow = 20, totalSteps;
-        totalSteps = events.collect({ |e| e[2] ? 1 }).sum;
+        var maxShow = 20, totalDur;
+        totalDur = events.collect({ |e| e[2] }).sum;
         "PCode: '%'".format(code).postln;
+        if (source != code) {
+            "Genome: '%' (gen %)".format(source, generation).postln;
+        };
         if (hasRegex) { "Regex: enabled (re-expanded each loop)".postln };
+        if (isSelfMod) { "Self-mod: enabled (genome mutates each loop)".postln };
         "Expanded: % chars (example)".format(expanded.size).postln;
-        "Events: % (% steps merged)".format(totalSteps, events.size).postln;
-        "Duration: ~% sec".format((totalSteps * stepDur).round(0.001)).postln;
+        "Events: %".format(events.size).postln;
+        "Duration: ~% sec".format(totalDur.round(0.001)).postln;
         events.keep(maxShow).do { |e, i|
-            "  [%] % %Hz x%".format(i, e[0], e[1].round(0.01), e[2] ? 1).postln
+            "  [%] % %Hz %s amp % %".format(
+                i, e[0], e[1].round(0.01), e[2].round(0.001), e[3].round(0.01), e[4]
+            ).postln
         };
         if (events.size > maxShow) {
             "  ... (% more)".format(events.size - maxShow).postln;
@@ -543,8 +888,9 @@ PCode {
     }
 
     printOn { |stream|
-        stream << "PCode('" << code << "', " << events.size << " events, "
-        << (events.size * stepDur).round(0.001) << "sec"
-        << if(hasRegex) { ", regex" } { "" } << ")";
+        stream << "PCode('" << source << "', " << events.size << " events, "
+        << events.collect({ |e| e[2] }).sum.round(0.001) << "sec"
+        << if(hasRegex) { ", regex" } { "" }
+        << if(isSelfMod) { ", gen " ++ generation } { "" } << ")";
     }
 }
