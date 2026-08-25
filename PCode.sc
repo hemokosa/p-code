@@ -25,7 +25,7 @@ PCode {
     var <hasRegex;
     var <source, <generation, <isSelfMod, <>verbose;
     var heldSynth, heldType, heldFreq, heldAmp;
-    var pending, cycles;
+    var <pending, cycles, justCommitted;
 
     *initClass {
         version = "Continuo";
@@ -192,6 +192,7 @@ PCode {
         source = code;
         generation = 0;
         cycles = 0;
+        justCommitted = false;
         isPlaying = false;
         isLooping = false;
         hasRegex = code.find("(").notNil;
@@ -325,7 +326,11 @@ PCode {
                     };
                 };
                 ast = this.prRxParse(regexStr);
-                result = result ++ this.prRxGen(ast);
+                // Every group draws from what is left of the same budget, so
+                // several greedy groups in one line cannot add up past it.
+                result = result ++ this.prRxGen(
+                    ast, (maxExpansion - result.size).max(0)
+                );
             } {
                 result = result ++ str[i].asString;
                 i = i + 1;
@@ -498,34 +503,42 @@ PCode {
 
     // --- Regex Generator (AST -> random string) ---
 
-    prRxGen { |node|
-        var type, count, result;
-        if (node.isNil) { ^"" };
+    // Emits into a shared buffer under the same budget the other expanders
+    // use. Nested quantifiers multiply — ((.{1024}){1024}){1024} is a billion
+    // characters — so the cap has to be checked inside the repeat loop, not
+    // only on the result.
+    prRxGen { |node, room|
+        var out = List.new;
+        this.prRxEmit(node, out, room ? maxExpansion);
+        ^out.as(String)
+    }
+
+    prRxEmit { |node, out, room|
+        var type, count;
+        if (node.isNil) { ^this };
+        if (out.size >= room) { ^this };
         type = node[0];
         case
-        { type == \lit } { ^node[1] }
-        { type == \dot } { ^dotChars[dotChars.size.rand].asString }
+        { type == \lit } {
+            node[1].do { |c| if (out.size < room) { out.add(c) } };
+        }
+        { type == \dot } { out.add(dotChars[dotChars.size.rand]) }
         { type == \class } {
-            if (node[1].size > 0) {
-                ^node[1][node[1].size.rand].asString;
-            };
-            ^"";
+            if (node[1].size > 0) { out.add(node[1][node[1].size.rand]) };
         }
         { type == \alt } {
-            ^this.prRxGen(node[1][node[1].size.rand]);
+            this.prRxEmit(node[1][node[1].size.rand], out, room);
         }
         { type == \seq } {
-            result = "";
-            node[1].do { |item| result = result ++ this.prRxGen(item) };
-            ^result;
+            node[1].do { |item| this.prRxEmit(item, out, room) };
         }
         { type == \rep } {
             count = rrand(node[2], node[3]);
-            result = "";
-            count.do { result = result ++ this.prRxGen(node[1]) };
-            ^result;
+            count.do {
+                if (out.size < room) { this.prRxEmit(node[1], out, room) };
+            };
         };
-        ^"";
+        ^this
     }
 
     // ========== Bracket Expansion ==========
@@ -648,12 +661,15 @@ PCode {
     prTokenize { |str|
         var result, i, freq, op, char, numStr, num, hasDot;
         var dur, amp, rebind, sym;
-        var lastNum, lastFreq, heard, artic;
+        var lastNum, lastFreq, heard, artic, prevFreq;
         result = List.new;
         i = 0;
         freq = 0;
         op = nil;
         lastNum = 0;
+        // What the register held before the most recent number. '_' and ';'
+        // read the register but must not consume it, so they put this back.
+        prevFreq = 0;
         // The pitch last actually heard. Code that asks for a waveform
         // without a usable frequency gets this instead of silence.
         lastFreq = defaultFreq;
@@ -680,6 +696,7 @@ PCode {
                 };
                 num = numStr.asFloat;
                 lastNum = num;
+                prevFreq = freq;
 
                 if (op.notNil) {
                     freq = this.prApplyOp(op, freq, num);
@@ -730,8 +747,11 @@ PCode {
                     { sym == $N } { result.add([\saw, heard, dur, amp, artic]) }
                     { sym == $[ } { result.add([\pulse, heard, dur, amp, artic]) }
                     { sym == $= } { result.add([\rest, 0, dur, amp, artic]) }
-                    { sym == $_ } { dur = 1 / freq.clip(0.5, 500) }
-                    { sym == $; } { amp = freq.clip(0, 1) }
+                    // These read the shared register and hand it back. A
+                    // directive should cost a tempo or a level, never the
+                    // pitch that was already there.
+                    { sym == $_ } { dur = 1 / freq.clip(0.5, 500); freq = prevFreq }
+                    { sym == $; } { amp = freq.clip(0, 1); freq = prevFreq }
                     { sym == $+ } { op = $+ }
                     { sym == $- } { op = $- }
                     { sym == $* } { op = $* }
@@ -780,12 +800,21 @@ PCode {
         // so a pattern is never cut in half.
         pending !? { |prepared| this.prAdopt(prepared); pending = nil };
 
-        if (hasRegex or: { isSelfMod }) {
-            phenotype = this.prExpandAll(source);
-            expanded = phenotype;
-            events = this.prMergeEvents(this.prTokenize(phenotype));
-        } {
+        if (justCommitted) {
+            // Play exactly what was prepared off the critical path. Without
+            // this, regex and self-modifying code would be re-expanded and
+            // re-tokenized right here, which is the work the swap was meant
+            // to have done in advance.
+            justCommitted = false;
             phenotype = expanded;
+        } {
+            if (hasRegex or: { isSelfMod }) {
+                phenotype = this.prExpandAll(source);
+                expanded = phenotype;
+                events = this.prMergeEvents(this.prTokenize(phenotype));
+            } {
+                phenotype = expanded;
+            };
         };
 
         this.prPlayEvents(events);
@@ -853,6 +882,10 @@ PCode {
         isSelfMod = prepared.isSelfMod;
         // A different genome is a different lineage, so the count starts over.
         generation = 0;
+        // The phenotype was built while the old code was still playing, so
+        // the next cycle can use it as-is. The boundary commits; it does not
+        // compute. Regeneration resumes on the cycle after that.
+        justCommitted = true;
         if (verbose) { "swap -> %".format(code).postln };
     }
 

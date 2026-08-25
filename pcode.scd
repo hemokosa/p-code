@@ -226,9 +226,10 @@ PCode.hush;
 // ';' reads the register as amplitude (0-1)
 PCode.go("0.1;441~~0.8;441~~");
 
-// Both share the single frequency register: ';' consumes the frequency
-PCode("441~0.5;~").dump;           // the second ~ is 0.5Hz
-PCode("0.5;441~~").dump;           // correct
+// '_' and ';' read the shared register and hand it back, so a directive
+// never costs you the pitch that was already there
+PCode("441~0.5;~").dump;           // both ~ are 441Hz, the second at amp 0.5
+PCode("0.5;441~~").dump;           // same result written the other way
 
 // '?XY' rebinds symbol X to behave as Y for the rest of the generation
 PCode("441~~?~N441~~").dump;       // sine, then sawtooth
@@ -295,7 +296,7 @@ PCode.go("~~~~");                  // forgot the frequency  -> 441Hz
 PCode.go("0~~~~");                 // frequency typed as 0  -> 441Hz
 PCode.go("4410000~~");             // one zero too many     -> folded to 8613Hz
 PCode.go("0.5~~");                 // decimal slipped       -> folded to 64Hz
-PCode.go("441~0.5;~~");            // ';' ate the frequency -> stays at 441Hz
+PCode.go("441~0.5;~~");            // ';' only takes the level -> stays at 441Hz
 PCode.go("441-441~~");             // arithmetic hit zero   -> 441Hz
 PCode.hush;
 

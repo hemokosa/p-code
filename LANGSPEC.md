@@ -148,7 +148,9 @@ the old code keeps playing
   → the outgoing note is released after the new one is already sounding
 ```
 
-Expansion and tokenization happen before the switch, so nothing is computed on the boundary itself. A pattern is never cut in half. Measured on a 2.00 second cycle, the pitch changes 1.98 seconds in — at the boundary, not at the moment of the request.
+Expansion and tokenization happen before the switch, so nothing is computed on the boundary itself. The boundary commits and nothing more: the prepared phenotype is played as-is for one cycle, and regex or self-modifying code resumes regenerating from the cycle after that. A pattern is never cut in half. Measured on a 2.00 second cycle, the pitch changes 1.98 seconds in — at the boundary, not at the moment of the request.
+
+The cost lands where the old code is still covering it. Swapping into `441((.{500}){500})` spends 848 ms inside `swap`, and none at the boundary.
 
 Code that produces no events at all is refused and the performance continues untouched. That is the only state this language treats as unplayable.
 
@@ -207,11 +209,11 @@ These ordinary typos all used to fall silent.
 441-441~~     arithmetic landed on zero   -> 0 Hz
 ```
 
-So "replace what cannot be read with noise" became "infer what was meant from what is nearby". Five mechanisms do this.
+So "replace what cannot be read with noise" became "infer what was meant from what is nearby". Six mechanisms do this.
 
 **1. Octave folding.** A frequency outside the audible band is folded into it by octaves rather than clipped, so a mistyped digit moves the note an octave instead of out of hearing. The pitch class survives. Only the sounding pitch is folded — the register keeps its exact value, so arithmetic stays exact. A side effect: sweeps no longer run out of hearing, they wrap and rise forever.
 
-**2. Frequency memory.** A waveform reached with no usable frequency uses the last pitch actually heard, or `defaultFreq` (441 Hz) if nothing has sounded yet. This also fixes `;` swallowing the frequency.
+**2. Frequency memory.** A waveform reached with no usable frequency uses the last pitch actually heard, or `defaultFreq` (441 Hz) if nothing has sounded yet. `2_~~~~` sounds at 441 Hz rather than folding the tempo operand into a pitch.
 
 **3. Glyph reading.** An unreserved character is read as the waveform it resembles. The reserved symbols are already pictures of their waveforms, so this is consistent rather than arbitrary.
 
@@ -234,6 +236,8 @@ Punctuation becomes a rest, the way it becomes a pause when reading aloud. `Hell
 ```
 
 **5. Dangling operators.** An operator that reaches a waveform without its operand reuses the most recent number: `441+~` is 882 Hz.
+
+**6. Non-consuming directives.** `_` and `;` read the shared register and put back what was there, so setting a tempo or a level never costs the pitch already in hand. `441~0.5;~~` sounds 441 Hz twice, the second at amplitude 0.5.
 
 The band defaults to **50–10000 Hz**, deliberately inside the textbook 20–20000. The extremes are the first thing to go with age and small speakers do not reproduce them at all, so folding into a band everyone can actually hear serves the goal better. Under this default `11025[` sounds at 5512.5 Hz.
 
@@ -393,11 +397,11 @@ Each voice keeps its own tempo, so layering gives polyrhythm.
 0.1;441~ 0.8;441~
 ```
 
-Both share the **single frequency register**, so `;` consumes the frequency. Set it again afterwards.
+Both read the **single frequency register** and then hand it back, so a directive costs a tempo or a level, never the pitch that was already there.
 
 ```
-441~0.5;~     the second ~ is 0.5 Hz
-0.5;441~~     correct
+441~0.5;~     both ~ sound at 441 Hz; the second one at amp 0.5
+0.5;441~~     the same result written the other way
 ```
 
 `?XY` makes symbol `X` behave as symbol `Y` for the rest of the generation.
