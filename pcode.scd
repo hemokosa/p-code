@@ -21,6 +21,36 @@ s.waitForBoot {
 };
 )
 
+// ===== Swapping code while it plays =====
+// Evaluating go() during a performance does NOT cut the sound:
+//   old code keeps playing
+//     -> new code fully expanded and tokenized
+//     -> if playable, takes over at the next cycle boundary
+//     -> the outgoing note is released after the new one is sounding
+//
+// EVALUATE THESE ONE LINE AT A TIME (Cmd+Enter on each), listening in
+// between. Running them as a block just means "the last one" - there is no
+// boundary to wait for when the calls arrive milliseconds apart.
+
+PCode.go("2_441~~~~");             // a 2.0 second cycle. Let it play.
+PCode.go("2_882NNNN");             // now: the switch lands on the next boundary
+PCode.go("2_1323[[[[");            // again, after listening for a moment
+
+PCode.hush;                        // <- evaluate on its own, when done
+
+// Code producing no events is refused; the performance continues
+PCode.go("441~");
+PCode.swap("?~N");                 // -> false, 441~ keeps playing
+PCode.swap("882N");                // -> true, at the next boundary
+
+PCode.hush;
+
+// cut() does not wait for a boundary
+PCode.go("2_441~~~~");
+PCode.cut("2_882NNNN");            // replaces immediately, mid-pattern
+
+PCode.hush;
+
 // ===== Quick start =====
 
 PCode.go("441~");                  // sine wave 441Hz (looped)

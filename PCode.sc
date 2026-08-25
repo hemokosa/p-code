@@ -25,6 +25,7 @@ PCode {
     var <hasRegex;
     var <source, <generation, <isSelfMod, <>verbose;
     var heldSynth, heldType, heldFreq, heldAmp;
+    var pending, cycles;
 
     *initClass {
         version = "Continuo";
@@ -109,8 +110,39 @@ PCode {
         ^super.new.init(codeString)
     }
 
-    // Replaces the whole population with a single new voice.
+    // The live-coding gesture. With one voice playing this hands it the new
+    // code and lets it change at its own cycle boundary, so the sound never
+    // breaks. Otherwise it starts the replacement first and releases what was
+    // playing after, which still avoids a gap but cannot align to a boundary
+    // because layered voices have no shared one.
     *go { |codeString|
+        var voice, outgoing;
+
+        if (population.size == 1) {
+            population[0].swap(codeString);
+            ^population[0]
+        };
+
+        voice = this.new(codeString);
+        if (voice.events.size == 0) {
+            "go refused: '%' produces no events".format(codeString).postln;
+            ^current
+        };
+        outgoing = population.copy;
+        voice.loop;
+        outgoing.do { |v| v.stop };
+        ^voice
+    }
+
+    // Hands the current voice new code, taking effect at its next cycle
+    // boundary. Returns false if the code produces nothing playable.
+    *swap { |codeString|
+        if (current.isNil) { ^this.go(codeString).notNil };
+        ^current.swap(codeString)
+    }
+
+    // Replaces everything immediately, cutting the sound.
+    *cut { |codeString|
         this.hush;
         ^this.new(codeString).loop;
     }
@@ -159,6 +191,7 @@ PCode {
         code = codeString ? "";
         source = code;
         generation = 0;
+        cycles = 0;
         isPlaying = false;
         isLooping = false;
         hasRegex = code.find("(").notNil;
@@ -742,6 +775,11 @@ PCode {
 
     prPlayGeneration {
         var phenotype;
+
+        // The cycle boundary: new code takes over here, between generations,
+        // so a pattern is never cut in half.
+        pending !? { |prepared| this.prAdopt(prepared); pending = nil };
+
         if (hasRegex or: { isSelfMod }) {
             phenotype = this.prExpandAll(source);
             expanded = phenotype;
@@ -770,6 +808,52 @@ PCode {
 
             nSpawn.min(maxSpawnPerGen).do { this.prSpawn };
         };
+
+        // Counts what this voice has actually played, across code changes.
+        // Never reset on adoption: once a voice has sounded, later swaps must
+        // keep waiting for a boundary.
+        cycles = cycles + 1;
+    }
+
+    // ========== Hot swap ==========
+
+    // Hands a running voice new code without breaking the sound. The new code
+    // is fully expanded and tokenized here, while the old one is still
+    // playing; only if that yields something playable is it queued. The
+    // exchange itself happens at the next cycle boundary, and the old note is
+    // released after the new one is already sounding.
+    //
+    // Returns false and keeps the current performance untouched if the new
+    // code produces no events at all — the one thing this language treats as
+    // unplayable.
+    swap { |newCode|
+        var prepared = PCode(newCode);
+        if (prepared.events.size == 0) {
+            if (verbose) {
+                "swap refused: '%' produces no events".format(newCode).postln;
+            };
+            ^false
+        };
+        // A voice that has not sounded yet has no boundary to wait for, and
+        // queueing here would leave `code` describing something that is never
+        // going to play. Two go() calls in a row should simply mean the second
+        // one, so take it now.
+        if (cycles == 0) { this.prAdopt(prepared); ^true };
+        pending = prepared;
+        ^true
+    }
+
+    // Called at the top of a generation, never mid-pattern.
+    prAdopt { |prepared|
+        code      = prepared.code;
+        source    = prepared.source;
+        expanded  = prepared.expanded;
+        events    = prepared.events;
+        hasRegex  = prepared.hasRegex;
+        isSelfMod = prepared.isSelfMod;
+        // A different genome is a different lineage, so the count starts over.
+        generation = 0;
+        if (verbose) { "swap -> %".format(code).postln };
     }
 
     // Replication is imperfect: the child carries one copying error, so a
@@ -801,7 +885,7 @@ PCode {
 
     // Frequencies arrive already folded into the audible band by the tokenizer.
     prSound { |type, freq, dur, amp, artic|
-        var unchanged;
+        var unchanged, previous;
 
         if (type == \rest) { ^this.prRelease };
 
@@ -823,12 +907,16 @@ PCode {
             ^this
         };
 
-        this.prRelease;
+        // Start the replacement first and release the outgoing note after, so
+        // the two fades overlap instead of meeting at silence. This is what
+        // carries the sound across a code swap as well as a note change.
+        previous = heldSynth;
         heldSynth = Synth(("pcode_" ++ type ++ "_held").asSymbol,
             [\freq, freq, \amp, amp]);
         heldType = type;
         heldFreq = freq;
         heldAmp = amp;
+        previous !? { |syn| syn.set(\gate, 0) };
         ^this
     }
 

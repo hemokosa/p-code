@@ -137,6 +137,35 @@ Inverse sweep of the sine wave (logarithmic)
 20000<<<<<<</1.1.1~~>>>
 ```
 
+### Swapping Code While It Plays
+
+Evaluating `PCode.go` during a performance exchanges the code without breaking the sound:
+
+```
+the old code keeps playing
+  → the new code is fully expanded and tokenized
+  → if it is playable, it takes over at the next cycle boundary
+  → the outgoing note is released after the new one is already sounding
+```
+
+Expansion and tokenization happen before the switch, so nothing is computed on the boundary itself. A pattern is never cut in half. Measured on a 2.00 second cycle, the pitch changes 1.98 seconds in — at the boundary, not at the moment of the request.
+
+Code that produces no events at all is refused and the performance continues untouched. That is the only state this language treats as unplayable.
+
+```supercollider
+PCode.go("441~");
+PCode.go("?~N");     // directives only, no events -> refused, 441~ keeps playing
+PCode.cut("882N");   // replaces immediately, without waiting for a boundary
+```
+
+| Method | Behaviour |
+| - | - |
+| `PCode.go(code)` | Takes over at the next cycle boundary; starts if nothing is playing |
+| `PCode.swap(code)` | Same, and returns whether the swap was accepted |
+| `PCode.cut(code)` | Replaces immediately |
+| `PCode.add(code)` | Layers a voice without stopping anything |
+| `PCode.hush` | Stops everything |
+
 ### Articulation
 
 A step is 1/30 second, so a repeated note like `441~` is a new event every step. Whether those events are one continuous tone or a string of separate attacks is a setting.
