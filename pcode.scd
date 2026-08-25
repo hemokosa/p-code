@@ -265,7 +265,7 @@ PCode.hush;
 
 // The same choice can be written in the code: |p |t |g
 // It overrides the class setting for that generation only.
-PCode.go("|p 441~");               // plucked, whatever the class setting is
+PCode.go("|p441~");               // plucked, whatever the class setting is
 PCode.go("|t441~");                // tied
 PCode.go("|g441~");                // glided
 PCode.go("441~~|p441~~|g441~~");   // switch partway through

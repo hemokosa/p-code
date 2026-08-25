@@ -19,6 +19,7 @@ PCode {
     classvar selfOps, mutClasses, maxMutations, maxGenome;
     classvar <>minFreq, <>maxFreq, <>defaultFreq;
     classvar glyphMap, waveChars;
+    classvar <group;
 
     var <code, <expanded, <events;
     var routine, <isPlaying, <isLooping;
@@ -74,7 +75,16 @@ PCode {
 
     *setup {
         var fadeTime = 0.002;
-        var waves = (
+        var waves;
+
+        // Everything P-Code makes lives in one group, so `hush` and `panic`
+        // can sweep it in a single message. A held synth waits for a gate
+        // message to die, and at very short step lengths some of those never
+        // land; without a group to clear, a stranded note is stuck for the
+        // life of the server and they accumulate until /s_new fails.
+        group = Group.new(Server.default);
+
+        waves = (
             sine:  { |freq| SinOsc.ar(freq) },
             tri:   { |freq| LFTri.ar(freq) },
             saw:   { |freq| LFSaw.ar(freq) },
@@ -156,6 +166,21 @@ PCode {
         population.copy.do { |voice| voice.stop };
         population = List.new;
         current = nil;
+        // Close the gates first so held notes fade rather than click, then
+        // sweep the group: anything whose gate message went missing dies here
+        // instead of accumulating for the life of the server.
+        group !? { |g| g.freeAll };
+    }
+
+    // Last resort when the server is already full: drops every P-Code node
+    // without waiting for fades, and forgets every voice. Leaves synths that
+    // belong to anything else on the server alone.
+    *panic {
+        population.copy.do { |voice| voice.stop };
+        population = List.new;
+        current = nil;
+        group !? { |g| g.freeAll };
+        "P-Code: all voices dropped.".postln;
     }
 
     *status {
@@ -750,7 +775,10 @@ PCode {
                     // These read the shared register and hand it back. A
                     // directive should cost a tempo or a level, never the
                     // pitch that was already there.
-                    { sym == $_ } { dur = 1 / freq.clip(0.5, 500); freq = prevFreq }
+                    // Capped at 60 steps/sec, not because faster is musically
+                    // wrong but because above ~67 the server starts stranding
+                    // held notes that never get their gate message.
+                    { sym == $_ } { dur = 1 / freq.clip(0.5, 60); freq = prevFreq }
                     { sym == $; } { amp = freq.clip(0, 1); freq = prevFreq }
                     { sym == $+ } { op = $+ }
                     { sym == $- } { op = $- }
@@ -920,12 +948,18 @@ PCode {
     prSound { |type, freq, dur, amp, artic|
         var unchanged, previous;
 
+        // A stopped voice makes no sound. Its routine can still get one more
+        // step in after stop() has already released the held note, and that
+        // synth would have nobody left to close its gate — one orphan per
+        // retirement, which is what filled the server under turnover.
+        if (isPlaying.not) { ^this };
+
         if (type == \rest) { ^this.prRelease };
 
         if (artic == \pluck) {
             this.prRelease;
             ^Synth(("pcode_" ++ type).asSymbol,
-                [\freq, freq, \dur, dur, \amp, amp]);
+                [\freq, freq, \dur, dur, \amp, amp], PCode.group);
         };
 
         // Nothing about the note changed, so let the oscillator keep running.
@@ -945,7 +979,7 @@ PCode {
         // carries the sound across a code swap as well as a note change.
         previous = heldSynth;
         heldSynth = Synth(("pcode_" ++ type ++ "_held").asSymbol,
-            [\freq, freq, \amp, amp]);
+            [\freq, freq, \amp, amp], PCode.group);
         heldType = type;
         heldFreq = freq;
         heldAmp = amp;
