@@ -128,17 +128,21 @@ PCode {
         ^super.new.init(codeString)
     }
 
-    // The live-coding gesture. With one voice playing this hands it the new
+    // The live-coding gesture. With one voice looping this hands it the new
     // code and lets it change at its own cycle boundary, so the sound never
     // breaks. Otherwise it starts the replacement first and releases what was
-    // playing after, which still avoids a gap but cannot align to a boundary
+    // looping after, which still avoids a gap but cannot align to a boundary
     // because layered voices have no shared one.
+    //
+    // One-shots take no part in the exchange. They end by themselves, and
+    // code handed to one would end with it.
     *go { |codeString|
         var voice, outgoing;
 
-        if (population.size == 1) {
-            population[0].swap(codeString);
-            ^population[0]
+        outgoing = population.select { |v| v.isLooping };
+        if (outgoing.size == 1) {
+            outgoing[0].swap(codeString);
+            ^outgoing[0]
         };
 
         voice = this.new(codeString);
@@ -146,7 +150,6 @@ PCode {
             "go refused: '%' produces no events".format(codeString).postln;
             ^current
         };
-        outgoing = population.copy;
         voice.loop;
         outgoing.do { |v| v.stop };
         ^voice
@@ -155,8 +158,12 @@ PCode {
     // Hands the current voice new code, taking effect at its next cycle
     // boundary. Returns false if the code produces nothing playable.
     *swap { |codeString|
-        if (current.isNil) { ^this.go(codeString).notNil };
-        ^current.swap(codeString)
+        var voice;
+        if (current.notNil and: { current.isLooping }) {
+            ^current.swap(codeString)
+        };
+        voice = this.go(codeString);
+        ^voice.notNil and: { voice.isLooping }
     }
 
     // Replaces everything immediately, cutting the sound.
@@ -213,12 +220,19 @@ PCode {
     // population is FIFO, so index 0 is the oldest living voice.
     *prRegister { |voice|
         if (population.includes(voice).not) { population.add(voice) };
-        current = voice;
+        this.prUpdateCurrent;
     }
 
     *prUnregister { |voice|
         population.remove(voice);
-        if (current === voice) { current = population.last };
+        this.prUpdateCurrent;
+    }
+
+    // The newest loop, or a one-shot only when nothing is looping: a passing
+    // one-shot should not hide the performance it was played over.
+    *prUpdateCurrent {
+        var loops = population.select { |v| v.isLooping };
+        current = if (loops.size > 0) { loops.last } { population.last };
     }
 
     // Never retires `except`: a voice that stopped itself mid-generation
@@ -817,6 +831,8 @@ PCode {
         PCode.prRegister(this);
         routine = Routine({
             this.prPlayGeneration;
+            // Only true if swap() handed this voice new code meanwhile.
+            while { this.isLooping } { this.prPlayGeneration };
             this.stop;
         }).play;
         ^this
@@ -905,6 +921,9 @@ PCode {
             };
             ^false
         };
+        // A one-shot would stop before reaching the new code, so it goes on
+        // as a loop.
+        if (isPlaying) { isLooping = true; PCode.prUpdateCurrent };
         // A voice that has not sounded yet has no boundary to wait for, and
         // queueing here would leave `code` describing something that is never
         // going to play. Two go() calls in a row should simply mean the second
