@@ -77,12 +77,13 @@ PCode {
         var fadeTime = 0.002;
         var waves;
 
-        // Everything P-Code makes lives in one group, so `hush` and `panic`
-        // can sweep it in a single message. A held synth waits for a gate
-        // message to die, and at very short step lengths some of those never
-        // land; without a group to clear, a stranded note is stuck for the
-        // life of the server and they accumulate until /s_new fails.
+        // Everything P-Code makes lives in one group, so `panic` can sweep it
+        // in a single message without touching anyone else's synths.
         group = Group.new(Server.default);
+        // Cmd-period and s.freeAll both delete that group. These are told
+        // when it happens; adding them twice is harmless.
+        CmdPeriod.add(this);
+        ServerTree.add(this, \default);
 
         waves = (
             sine:  { |freq| SinOsc.ar(freq) },
@@ -106,8 +107,15 @@ PCode {
             // stops when the gate closes, so a repeated note is a single
             // unbroken tone instead of one attack every step.
             SynthDef(("pcode_" ++ name ++ "_held").asSymbol, { |out=0, freq=440, amp=0.3, gate=1|
+                // The impulse holds the gate open for the first control block.
+                // The server applies messages once per hardware buffer (10.7ms
+                // at 512 samples), so a step shorter than that can start and
+                // close a note before it has computed anything. An envelope
+                // whose gate was never open has nothing to release, never
+                // reaches its doneAction, and stays on the server for good.
                 var env = EnvGen.kr(
-                    Env.asr(fadeTime, 1, fadeTime, \lin), gate, doneAction: 2
+                    Env.asr(fadeTime, 1, fadeTime, \lin),
+                    gate + Impulse.kr(0), doneAction: 2
                 );
                 Out.ar(out, (ugen.value(freq) * env * Lag.kr(amp, fadeTime)).dup);
             }).add;
@@ -166,10 +174,19 @@ PCode {
         population.copy.do { |voice| voice.stop };
         population = List.new;
         current = nil;
-        // Close the gates first so held notes fade rather than click, then
-        // sweep the group: anything whose gate message went missing dies here
-        // instead of accumulating for the life of the server.
-        group !? { |g| g.freeAll };
+    }
+
+    // Cmd-period stops the clocks, so every routine is dead after it. Forget
+    // the voices too: otherwise the next go() would hand its code to a voice
+    // that will never reach another cycle boundary.
+    *doOnCmdPeriod { this.hush }
+
+    // Runs whenever the server's node tree has been emptied and rebuilt. The
+    // voices may still be running; they only need somewhere to play and must
+    // stop believing that their old note is still sounding.
+    *doOnServerTree { |server|
+        group = Group.new(server);
+        population.do { |voice| voice.prForgetHeld };
     }
 
     // Last resort when the server is already full: drops every P-Code node
@@ -775,10 +792,7 @@ PCode {
                     // These read the shared register and hand it back. A
                     // directive should cost a tempo or a level, never the
                     // pitch that was already there.
-                    // Capped at 60 steps/sec, not because faster is musically
-                    // wrong but because above ~67 the server starts stranding
-                    // held notes that never get their gate message.
-                    { sym == $_ } { dur = 1 / freq.clip(0.5, 60); freq = prevFreq }
+                    { sym == $_ } { dur = 1 / freq.clip(0.5, 500); freq = prevFreq }
                     { sym == $; } { amp = freq.clip(0, 1); freq = prevFreq }
                     { sym == $+ } { op = $+ }
                     { sym == $- } { op = $- }
@@ -948,10 +962,8 @@ PCode {
     prSound { |type, freq, dur, amp, artic|
         var unchanged, previous;
 
-        // A stopped voice makes no sound. Its routine can still get one more
-        // step in after stop() has already released the held note, and that
-        // synth would have nobody left to close its gate — one orphan per
-        // retirement, which is what filled the server under turnover.
+        // A stopped voice makes no sound: a note started after stop() would
+        // have nobody left to close its gate.
         if (isPlaying.not) { ^this };
 
         if (type == \rest) { ^this.prRelease };
@@ -989,6 +1001,10 @@ PCode {
 
     prRelease {
         heldSynth !? { |syn| syn.set(\gate, 0) };
+        ^this.prForgetHeld
+    }
+
+    prForgetHeld {
         heldSynth = nil;
         heldType = nil;
         ^this
